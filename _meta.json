@@ -1,0 +1,46 @@
+{
+  "name": "studybible",
+  "version": "1.0.0",
+  "description": "CLI wrapper around the Study Bible MCP server (djayatillake/studybible-mcp). 18 scholarly Bible study tools via remote SSE — no MCP registration required.",
+  "author": {
+    "name": "Karl Kenneth Alibuas",
+    "organization": "OpenLumin",
+    "email": "kalibuas@gmail.com"
+  },
+  "license": "MIT",
+  "upstream": {
+    "repo": "https://github.com/djayatillake/studybible-mcp",
+    "server_url": "https://studybible-mcp.fly.dev/sse",
+    "data_license": "CC BY 4.0 (STEPBible), CC BY-SA 4.0 (BibleAquifer/ACAI), public domain (BDB, Abbott-Smith)"
+  },
+  "tools": [
+    "lookup_verse",
+    "word_study",
+    "search_lexicon",
+    "get_cross_references",
+    "lookup_name",
+    "parse_morphology",
+    "search_by_strongs",
+    "get_study_notes",
+    "get_bible_dictionary",
+    "get_key_terms",
+    "explore_genealogy",
+    "explore_person_events",
+    "explore_place",
+    "find_connection",
+    "people_in_passage",
+    "graph_enriched_search",
+    "get_ane_context",
+    "find_similar_passages"
+  ],
+  "requires": {
+    "python": ">=3.10",
+    "packages": ["mcp"],
+    "installer": "uv (auto-installs mcp on first run via `uv run --with mcp ...`)"
+  },
+  "install_paths": {
+    "mavis": "~/.mavis/skills/studybible/",
+    "claude_code": "~/.claude/skills/studybible/ (symlink recommended)",
+    "codex": "~/.codex/skills/studybible/ (symlink recommended)"
+  }
+}

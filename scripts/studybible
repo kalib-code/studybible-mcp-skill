@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""
+studybible — CLI for the Study Bible MCP server (remote SSE).
+
+Each subcommand maps to one of the 18 MCP tools. The script talks to
+https://studybible-mcp.fly.dev/sse via the official `mcp` Python client.
+
+No MCP server registration is performed (`mavis mcp add` is NOT used).
+Each invocation opens a fresh SSE session, calls the tool, prints JSON.
+
+USAGE
+    studybible <subcommand> [args] [--pretty] [--url URL]
+
+SUBCOMMANDS (map 1:1 to MCP tools)
+    verse         lookup_verse(reference, include_original, include_morphology)
+    word          word_study(strongs|word, language)
+    search        search_lexicon(query, language, limit)
+    refs          get_cross_references(reference, theme, source, limit, min_strength)
+    name          lookup_name(name, type)
+    morphology    parse_morphology(code, language)
+    strongs       search_by_strongs(strongs, limit)
+    notes         get_study_notes(reference, chapter_only)
+    dictionary    get_bible_dictionary(topic)
+    key-term      get_key_terms(term)
+    genealogy     explore_genealogy(person, direction, generations)
+    person-events explore_person_events(person)
+    place         explore_place(place)
+    connection    find_connection(person1, person2)
+    people        people_in_passage(reference)
+    graph-search  graph_enriched_search(reference)
+    ane           get_ane_context(reference, dimension, period, detail_level)
+    similar       find_similar_passages(reference, limit)
+    tools         List all tools exposed by the server (debug)
+
+EXAMPLES
+    studybible verse "John 3:16" --pretty
+    studybible word G26 --pretty
+    studybible search love --lang greek --limit 5
+    studybible refs "Romans 8:28" --limit 10 --pretty
+    studybible name David --type person
+    studybible morphology V-AAI-3S
+    studybible strongs G26 --limit 20
+    studybible notes "John 3:16"
+    studybible dictionary "Pharisees"
+    studybible key-term atonement
+    studybible genealogy David --generations 5
+    studybible person-events Moses
+    studybible place Jerusalem --pretty
+    studybible connection Abraham Jesus
+    studybible people "Romans 8"
+    studybible graph-search "Genesis 22:1"
+    studybible ane "Genesis 1:1" --dimension cosmology_worldview
+    studybible similar "Daniel 7:7" --limit 5
+
+FLAGS
+    --pretty / -p   Render human-readable Markdown instead of JSON
+    --url URL       Override the MCP server URL (default: env STUDYBIBLE_MCP_URL
+                    or https://studybible-mcp.fly.dev/sse)
+    --raw           Print only the first text block (skip envelope)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+# Allow `python studybible ...` from anywhere
+sys.path.insert(0, str(Path(__file__).parent / "lib"))
+
+from mcp_client import call_tool, list_tools  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Argument builders — translate friendly flags to MCP tool arguments
+# ---------------------------------------------------------------------------
+
+def build_verse(ns) -> dict:
+    args = {"reference": ns.reference}
+    if ns.no_original:
+        args["include_original"] = False
+    if ns.morphology:
+        args["include_morphology"] = True
+    return args
+
+
+def build_word(ns) -> dict:
+    args = {}
+    if ns.strongs:
+        args["strongs"] = ns.strongs
+    elif ns.word:
+        args["word"] = ns.word
+    else:
+        raise SystemExit("word: must pass either STRONGS (e.g. G26) or WORD")
+    if ns.language:
+        args["language"] = ns.language
+    return args
+
+
+def build_search(ns) -> dict:
+    args = {"query": ns.query, "limit": ns.limit}
+    if ns.language:
+        args["language"] = ns.language
+    return args
+
+
+def build_refs(ns) -> dict:
+    args = {"limit": ns.limit}
+    if ns.reference:
+        args["reference"] = ns.reference
+    if ns.theme:
+        args["theme"] = ns.theme
+    if ns.source:
+        args["source"] = ns.source
+    if ns.min_strength is not None:
+        args["min_strength"] = ns.min_strength
+    if not args.get("reference") and not args.get("theme"):
+        raise SystemExit("refs: must pass --reference or --theme")
+    return args
+
+
+def build_name(ns) -> dict:
+    args = {"name": ns.name}
+    if ns.type:
+        args["type"] = ns.type
+    return args
+
+
+def build_morphology(ns) -> dict:
+    return {"code": ns.code, "language": ns.language or "greek"}
+
+
+def build_strongs(ns) -> dict:
+    return {"strongs": ns.strongs, "limit": ns.limit}
+
+
+def build_notes(ns) -> dict:
+    args = {"reference": ns.reference}
+    if ns.chapter_only:
+        args["chapter_only"] = True
+    return args
+
+
+def build_dict(ns) -> dict:
+    return {"topic": ns.topic}
+
+
+def build_keyterm(ns) -> dict:
+    return {"term": ns.term}
+
+
+def build_genealogy(ns) -> dict:
+    args = {"person": ns.person, "generations": ns.generations}
+    if ns.direction:
+        args["direction"] = ns.direction
+    return args
+
+
+def build_person_events(ns) -> dict:
+    return {"person": ns.person}
+
+
+def build_place(ns) -> dict:
+    return {"place": ns.place}
+
+
+def build_connection(ns) -> dict:
+    return {"person1": ns.person1, "person2": ns.person2}
+
+
+def build_people(ns) -> dict:
+    return {"reference": ns.reference}
+
+
+def build_graph_search(ns) -> dict:
+    return {"reference": ns.reference}
+
+
+def build_ane(ns) -> dict:
+    args = {}
+    if ns.reference:
+        args["reference"] = ns.reference
+    if ns.dimension:
+        args["dimension"] = ns.dimension
+    if ns.period:
+        args["period"] = ns.period
+    if ns.detail:
+        args["detail_level"] = ns.detail
+    return args
+
+
+def build_similar(ns) -> dict:
+    return {"reference": ns.reference, "limit": ns.limit}
+
+
+# ---------------------------------------------------------------------------
+# Subcommand registry
+# ---------------------------------------------------------------------------
+
+def _make_parser() -> argparse.ArgumentParser:
+    # Shared parent so --pretty / --raw / --url work in any position
+    # (before OR after the subcommand name).
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--pretty", "-p", action="store_true", help="Human-readable output")
+    common.add_argument("--raw", action="store_true", help="Print only the first text block")
+    common.add_argument("--url", default=os.environ.get("STUDYBIBLE_MCP_URL"),
+                        help="MCP server URL (default: STUDYBIBLE_MCP_URL or fly.dev/sse)")
+
+    p = argparse.ArgumentParser(
+        prog="studybible",
+        description="CLI for the Study Bible MCP server (remote SSE, no registration).",
+        parents=[common],
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # verse
+    s = sub.add_parser("verse", help="Lookup a verse with original language text", parents=[common])
+    s.add_argument("reference")
+    s.add_argument("--no-original", action="store_true",
+                   help="Skip Greek/Hebrew original text")
+    s.add_argument("--morphology", action="store_true",
+                   help="Include word-by-word morphological parsing")
+    s.set_defaults(builder=build_verse, tool="lookup_verse")
+
+    # word
+    s = sub.add_parser("word", help="Study a Greek/Hebrew word (LSJ/BDB + Abbott-Smith)", parents=[common])
+    s.add_argument("strongs", nargs="?", help="Strong's number, e.g. G26 or H430")
+    s.add_argument("word", nargs="?", help="English word to look up (alternative to STRONGS)")
+    s.add_argument("--language", "--lang", choices=["greek", "hebrew"],
+                   help="Language filter when using WORD")
+    s.set_defaults(builder=build_word, tool="word_study")
+
+    # search
+    s = sub.add_parser("search", help="Search lexicons for an English concept", parents=[common])
+    s.add_argument("query")
+    s.add_argument("--language", "--lang", choices=["greek", "hebrew"])
+    s.add_argument("--limit", type=int, default=10)
+    s.set_defaults(builder=build_search, tool="search_lexicon")
+
+    # refs
+    s = sub.add_parser("refs", help="Get cross-references for a verse or theme", parents=[common])
+    s.add_argument("--reference", help="Bible reference, e.g. 'John 3:16'")
+    s.add_argument("--theme",
+                   choices=["salvation_by_grace", "deity_of_christ", "atonement",
+                            "resurrection", "holy_spirit", "justification"])
+    s.add_argument("--source", choices=["ch", "tsk", "gage", "burnett"])
+    s.add_argument("--limit", type=int, default=8)
+    s.add_argument("--min-strength", type=int, dest="min_strength",
+                   help="TSK vote floor; also disables tier-1 suppression")
+    s.set_defaults(builder=build_refs, tool="get_cross_references")
+
+    # name
+    s = sub.add_parser("name", help="Look up a biblical person, place, or thing", parents=[common])
+    s.add_argument("name")
+    s.add_argument("--type", choices=["person", "place", "thing"])
+    s.set_defaults(builder=build_name, tool="lookup_name")
+
+    # morphology
+    s = sub.add_parser("morphology", help="Parse a morphology code (e.g. V-AAI-3S)", parents=[common])
+    s.add_argument("code")
+    s.add_argument("--language", "--lang", choices=["greek", "hebrew"], default="greek")
+    s.set_defaults(builder=build_morphology, tool="parse_morphology")
+
+    # strongs
+    s = sub.add_parser("strongs", help="Find all verses containing a Strong's number", parents=[common])
+    s.add_argument("strongs", help="Strong's number, e.g. G26 or H2617")
+    s.add_argument("--limit", type=int, default=20)
+    s.set_defaults(builder=build_strongs, tool="search_by_strongs")
+
+    # notes
+    s = sub.add_parser("notes", help="Scholarly study notes + translation notes", parents=[common])
+    s.add_argument("reference")
+    s.add_argument("--chapter-only", action="store_true")
+    s.set_defaults(builder=build_notes, tool="get_study_notes")
+
+    # dictionary
+    s = sub.add_parser("dictionary", help="Look up topic in Tyndale Bible Dictionary", parents=[common])
+    s.add_argument("topic")
+    s.set_defaults(builder=build_dict, tool="get_bible_dictionary")
+
+    # key-term
+    s = sub.add_parser("key-term", help="Look up a key theological term (FIA)", parents=[common])
+    s.add_argument("term")
+    s.set_defaults(builder=build_keyterm, tool="get_key_terms")
+
+    # genealogy
+    s = sub.add_parser("genealogy", help="Trace ancestry / descendants", parents=[common])
+    s.add_argument("person")
+    s.add_argument("--direction", choices=["ancestors", "descendants", "both"])
+    s.add_argument("--generations", type=int, default=5)
+    s.set_defaults(builder=build_genealogy, tool="explore_genealogy")
+
+    # person-events
+    s = sub.add_parser("person-events", parents=[common],
+                       help="Timeline of events in a biblical person's life")
+    s.add_argument("person")
+    s.set_defaults(builder=build_person_events, tool="explore_person_events")
+
+    # place
+    s = sub.add_parser("place", help="Explore a biblical place", parents=[common])
+    s.add_argument("place")
+    s.set_defaults(builder=build_place, tool="explore_place")
+
+    # connection
+    s = sub.add_parser("connection", parents=[common],
+                       help="Find relationship path between two biblical people")
+    s.add_argument("person1")
+    s.add_argument("person2")
+    s.set_defaults(builder=build_connection, tool="find_connection")
+
+    # people
+    s = sub.add_parser("people", help="People / places / events in a passage", parents=[common])
+    s.add_argument("reference")
+    s.set_defaults(builder=build_people, tool="people_in_passage")
+
+    # graph-search
+    s = sub.add_parser("graph-search", parents=[common],
+                       help="Verse + all entities + family relationships")
+    s.add_argument("reference")
+    s.set_defaults(builder=build_graph_search, tool="graph_enriched_search")
+
+    # ane
+    s = sub.add_parser("ane", help="Ancient Near East cultural context", parents=[common])
+    s.add_argument("reference", nargs="?", help="Bible reference (optional)")
+    s.add_argument("--dimension",
+                   choices=["cosmology_worldview", "religious_practices",
+                            "social_structure", "legal_covenant", "political_imperial",
+                            "economic_life", "literary_conventions", "warfare_military",
+                            "daily_life_material_culture", "death_afterlife",
+                            "gender_family", "education_literacy", "ane_methodology"])
+    s.add_argument("--period",
+                   choices=["patriarchal", "exodus_conquest", "judges_early_monarchy",
+                            "united_monarchy", "divided_monarchy", "assyrian_babylonian",
+                            "persian", "hellenistic", "roman"])
+    s.add_argument("--detail", choices=["brief", "standard", "full"], default="standard")
+    s.set_defaults(builder=build_ane, tool="get_ane_context")
+
+    # similar
+    s = sub.add_parser("similar", help="Find semantically similar passages", parents=[common])
+    s.add_argument("reference")
+    s.add_argument("--limit", type=int, default=10)
+    s.set_defaults(builder=build_similar, tool="find_similar_passages")
+
+    # tools (debug)
+    s = sub.add_parser("tools", help="List all tools exposed by the server", parents=[common])
+    s.set_defaults(builder=lambda ns: None, tool=None, list_tools=True)
+
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Output rendering
+# ---------------------------------------------------------------------------
+
+def render(result, *, pretty: bool = False, raw: bool = False) -> str:
+    """Render a CallTool result dict to a printable string."""
+    if raw:
+        for block in result.get("content", []):
+            text = block.get("text", "")
+            if isinstance(text, (dict, list)):
+                return json.dumps(text, indent=2, ensure_ascii=False)
+            return text
+    if pretty:
+        # Markdown-ish: render text blocks verbatim, structured as JSON if present
+        parts = []
+        for block in result.get("content", []):
+            text = block.get("text", "")
+            if isinstance(text, (dict, list)):
+                parts.append("```json\n" + json.dumps(text, indent=2, ensure_ascii=False) + "\n```")
+            else:
+                parts.append(str(text))
+        if result.get("structured") is not None:
+            parts.append("\n---\n**structured:**\n```json\n" +
+                         json.dumps(result["structured"], indent=2, ensure_ascii=False) +
+                         "\n```")
+        if result.get("is_error"):
+            parts.append("\n*[is_error=true]*")
+        return "\n\n".join(parts)
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _make_parser()
+    ns = parser.parse_args(argv)
+
+    if getattr(ns, "list_tools", False):
+        tools = list_tools(url=ns.url)
+        if ns.pretty:
+            for t in tools:
+                print(f"### {t['name']}")
+                if t.get("title"):
+                    print(f"*{t['title']}*")
+                if t.get("description"):
+                    print(f"\n{t['description']}\n")
+                print("---")
+        else:
+            print(json.dumps(tools, indent=2, ensure_ascii=False))
+        return 0
+
+    args = ns.builder(ns)
+    try:
+        result = call_tool(ns.tool, args, url=ns.url)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 1
+
+    print(render(result, pretty=ns.pretty, raw=ns.raw))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
